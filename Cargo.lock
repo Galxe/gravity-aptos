@@ -2592,6 +2592,7 @@ dependencies = [
  "aptos-types",
  "aptos-validator-transaction-pool",
  "async-trait",
+ "bcs 0.1.4",
  "bytes",
  "futures",
  "futures-channel",

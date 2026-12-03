@@ -7,7 +7,11 @@ use crate::{
     types::{JWKConsensusMsg, ObservedUpdate, ObservedUpdateResponse},
     update_certifier::TUpdateCertifier,
 };
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use api_types::{
+    config_storage::{BlockNumber, OnChainConfig, GLOBAL_CONFIG_STORAGE},
+    on_chain_config::oracle_state::OracleSourceState,
+};
 use aptos_channels::{aptos_channel, message_queues::QueueStyle};
 use aptos_crypto::{bls12381::PrivateKey, SigningKey};
 use aptos_logger::{debug, error, info, warn};
@@ -18,9 +22,11 @@ use aptos_types::{
         jwk::JWKMoveStruct, AllProvidersJWKs, Issuer, OIDCProvider, ObservedJWKs,
         ObservedJWKsUpdated, ProviderJWKs, QuorumCertifiedUpdate, SupportedOIDCProviders,
     },
+    move_any::Any as MoveAny,
     validator_txn::{Topic, ValidatorTransaction},
 };
 use aptos_validator_transaction_pool::{TxnGuard, VTxnPoolState};
+use bytes::Bytes;
 use futures_channel::oneshot;
 use futures_util::{
     future::{join_all, AbortHandle},
@@ -185,6 +191,27 @@ impl JWKManager {
             observed_nonce = ?observed_nonce,
             "Processing new observation."
         );
+        if observed_nonce.is_some() {
+            let source = Self::extract_source_key(&issuer)
+                .ok_or_else(|| anyhow!("Oracle observation has an invalid source identity"))?;
+            let storage = GLOBAL_CONFIG_STORAGE
+                .get()
+                .ok_or_else(|| anyhow!("Oracle config storage is unavailable"))?;
+            let snapshot: Bytes = storage
+                .fetch_config_bytes(OnChainConfig::OracleState, BlockNumber::Latest)
+                .ok_or_else(|| anyhow!("Committed Oracle state is unavailable"))?
+                .try_into()
+                .map_err(|error: String| anyhow!(error))?;
+            let progress: Vec<OracleSourceState> =
+                bcs::from_bytes(&snapshot).context("Invalid committed Oracle state")?;
+            let nonce = progress
+                .iter()
+                .find(|state| (state.source_type, state.source_id) == source)
+                .ok_or_else(|| anyhow!("Oracle source is missing from committed state"))?
+                .latest_nonce;
+            let state = self.states_by_issuer.entry(issuer.clone()).or_default();
+            state.refresh_committed_oracle_progress(&issuer, nonce)?;
+        }
         let state = self.states_by_issuer.entry(issuer.clone()).or_default();
         state.observed = Some(jwks.clone());
         
@@ -214,7 +241,10 @@ impl JWKManager {
         if needs_update {
             let observed = ProviderJWKs {
                 issuer: issuer.clone(),
-                version: state.on_chain_version() + 1,
+                version: state
+                    .on_chain_version()
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow!("JWK proposal version overflow"))?,
                 jwks,
             };
             let signature = self
@@ -556,6 +586,28 @@ impl PerProviderState {
         self.on_chain
             .as_ref()
             .map_or(0, |provider_jwks| provider_jwks.version)
+    }
+
+    fn refresh_committed_oracle_progress(&mut self, issuer: &Issuer, nonce: u128) -> Result<()> {
+        let cached_nonce = self.convert_oracle_nonce()?;
+        ensure!(
+            nonce >= cached_nonce,
+            "Persisted Oracle progress {nonce} is behind subscriber progress {cached_nonce}"
+        );
+        if nonce > cached_nonce {
+            let version = u64::try_from(nonce).context("Committed Oracle nonce exceeds the JWK version range")?;
+            *self = Self::new(ProviderJWKs {
+                issuer: issuer.clone(),
+                version,
+                jwks: vec![JWKMoveStruct {
+                    variant: MoveAny {
+                        type_name: "nonce".to_string(),
+                        data: nonce.to_be_bytes().to_vec(),
+                    },
+                }],
+            });
+        }
+        Ok(())
     }
 
     pub fn convert_oracle_nonce(&self) -> anyhow::Result<u128> {
