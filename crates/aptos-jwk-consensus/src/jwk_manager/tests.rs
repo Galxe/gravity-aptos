@@ -7,6 +7,12 @@ use crate::{
     types::{JWKConsensusMsg, ObservedUpdate, ObservedUpdateRequest, ObservedUpdateResponse},
     update_certifier::TUpdateCertifier,
 };
+use api_types::{
+    config_storage::{
+        BlockNumber, ConfigStorage, OnChainConfig, OnChainConfigResType, GLOBAL_CONFIG_STORAGE,
+    },
+    on_chain_config::oracle_state::OracleSourceState,
+};
 use aptos_bitvec::BitVec;
 use aptos_channels::aptos_channel;
 use aptos_crypto::{
@@ -27,7 +33,8 @@ use aptos_types::{
     validator_verifier::{ValidatorConsensusInfo, ValidatorVerifier},
 };
 use aptos_validator_transaction_pool::{TransactionFilter, VTxnPoolState};
-use futures_util::future::AbortHandle;
+use bytes::Bytes;
+use futures_util::{future::AbortHandle, StreamExt};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -448,6 +455,118 @@ async fn test_jwk_manager_state_transition() {
     // expected_states.remove(&issuer_bob);
     // expected_states.remove(&issuer_carl);
     assert_eq!(expected_states, jwk_manager.states_by_issuer);
+}
+
+#[tokio::test]
+async fn test_stale_oracle_certification_does_not_finish_replacement_proposal() {
+    let committed = Arc::new(TestOracleStorage(Mutex::new(3)));
+    assert!(GLOBAL_CONFIG_STORAGE.set(committed.clone()).is_ok());
+
+    let epoch = 999;
+    let key = Arc::new(PrivateKey::generate_for_testing());
+    let address = AccountAddress::ZERO;
+    let verifier = ValidatorVerifier::new(vec![ValidatorConsensusInfo::new(
+        address,
+        PublicKey::from(key.as_ref()),
+        1,
+    )]);
+    let certifier = Arc::new(DummyUpdateCertifier::default());
+    let pool = VTxnPoolState::default();
+    let mut manager = JWKManager::new(
+        key.clone(),
+        address,
+        Arc::new(EpochState::new(epoch, verifier)),
+        certifier.clone(),
+        pool.clone(),
+    );
+
+    let issuer = issuer_from_str("gravity://0/1/events");
+    let observation =
+        |payload| vec![JWK::Unsupported(UnsupportedJWK::new_for_testing("event", payload)).into()];
+    let certify = |index: usize| {
+        let update = certifier.invocations.lock()[index].1.clone();
+        let signature = key.sign(&update).unwrap();
+        let multi_sig = AggregateSignature::new(BitVec::from(vec![true]), Some(signature));
+        QuorumCertifiedUpdate { update, multi_sig }
+    };
+    let pool_transactions = || {
+        pool.pull(
+            Instant::now() + Duration::from_secs(3600),
+            epoch,
+            2048,
+            TransactionFilter::empty(),
+        )
+    };
+    manager
+        .process_new_observation(issuer.clone(), observation("first"), Some(4))
+        .unwrap();
+
+    // The first replacement follows committed progress. The second changes
+    // the payload while keeping the same proposal version.
+    for (index, (previous_version, payload)) in [(4, "recovered"), (7, "replacement")]
+        .into_iter()
+        .enumerate()
+    {
+        let stale = certify(index);
+        assert_eq!(stale.update.version, previous_version);
+        manager
+            .qc_update_tx
+            .push(issuer.clone(), stale.clone())
+            .unwrap();
+
+        *committed.0.lock() = 6;
+        manager
+            .process_new_observation(issuer.clone(), observation(payload), Some(7))
+            .unwrap();
+        let current = certifier.invocations.lock()[index + 1].1.clone();
+        assert_eq!(current.version, 7);
+        assert_ne!(current.jwks, stale.update.jwks);
+
+        let queued = manager.qc_update_rx.next().await.unwrap();
+        let rejected = manager.process_quorum_certified_update(queued);
+        assert!(
+            pool_transactions().is_empty(),
+            "stale certification populated the transaction pool (old version {previous_version})"
+        );
+        assert!(matches!(
+            &manager.states_by_issuer[&issuer].consensus_state,
+            ConsensusState::InProgress { my_proposal, .. } if my_proposal.observed == current
+        ));
+        assert!(rejected.is_err());
+    }
+
+    let matching = certify(2);
+    manager
+        .process_quorum_certified_update(matching.clone())
+        .unwrap();
+    assert!(matches!(
+        &manager.states_by_issuer[&issuer].consensus_state,
+        ConsensusState::Finished { quorum_certified, .. } if quorum_certified == &matching
+    ));
+    assert_eq!(
+        pool_transactions(),
+        vec![ValidatorTransaction::ObservedJWKUpdate(matching)]
+    );
+}
+
+struct TestOracleStorage(Mutex<u128>);
+
+impl ConfigStorage for TestOracleStorage {
+    fn fetch_config_bytes(
+        &self,
+        config_name: OnChainConfig,
+        block: BlockNumber,
+    ) -> Option<OnChainConfigResType> {
+        assert!(matches!(config_name, OnChainConfig::OracleState));
+        assert_eq!(block, BlockNumber::Latest);
+        let source = OracleSourceState {
+            source_type: 0,
+            source_id: 1,
+            latest_nonce: *self.0.lock(),
+            latest_position: 0,
+        };
+        Some(Bytes::from(bcs::to_bytes(&vec![source]).unwrap()).into())
+    }
 }
 
 fn new_rpc_observation_request(

@@ -34,6 +34,7 @@ aptos-time-service = { workspace = true }
 aptos-types = { workspace = true }
 aptos-validator-transaction-pool = { workspace = true }
 async-trait = { workspace = true }
+bcs = { workspace = true }
 bytes = { workspace = true }
 futures = { workspace = true }
 futures-channel = { workspace = true }
