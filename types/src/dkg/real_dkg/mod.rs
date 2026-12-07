@@ -3,13 +3,16 @@
 
 use crate::{
     dkg::{
-        real_dkg::rounding::DKGRounding, DKGSessionMetadata, DKGTrait, MayHaveRoundingSummary,
-        RoundingSummary,
+        real_dkg::rounding::{DKGRounding, RoundingVersion},
+        DKGSessionMetadata, DKGTrait, MayHaveRoundingSummary, RoundingSummary,
     },
     on_chain_config::OnChainRandomnessConfig,
     validator_verifier::{ValidatorConsensusInfo, ValidatorVerifier},
 };
 use anyhow::{anyhow, ensure};
+use api_types::on_chain_config::consensus_hardfork::{
+    consensus_hardforks, ConsensusHardfork, ConsensusHardforks,
+};
 use aptos_crypto::{bls12381, bls12381::PrivateKey};
 use aptos_dkg::{
     pvss,
@@ -25,6 +28,9 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, sync::Arc, time::Instant};
 
 pub mod rounding;
+
+#[cfg(test)]
+mod recovery_tests;
 
 pub type WTrx = pvss::das::WeightedTranscript;
 pub type DkgPP = <WTrx as Transcript>::PublicParameters;
@@ -85,12 +91,15 @@ impl DKGPvssConfig {
     }
 }
 
+/// Explicit constructor for deterministic tests and consumers that already resolved
+/// the session's hardfork rule. `dealer_epoch` belongs to the transcript's session.
 pub fn build_dkg_pvss_config(
-    cur_epoch: u64,
+    dealer_epoch: u64,
     secrecy_threshold: U64F64,
     reconstruct_threshold: U64F64,
     maybe_fast_path_secrecy_threshold: Option<U64F64>,
     next_validators: &[ValidatorConsensusInfo],
+    version: RoundingVersion,
 ) -> DKGPvssConfig {
     let validator_stakes: Vec<u64> = next_validators.iter().map(|vi| vi.voting_power).collect();
     let timer = Instant::now();
@@ -100,11 +109,12 @@ pub fn build_dkg_pvss_config(
         fast_wconfig,
         rounding_error,
         rounding_method,
-    } = DKGRounding::new(
+    } = DKGRounding::new_with_version(
         &validator_stakes,
         secrecy_threshold,
         reconstruct_threshold,
         maybe_fast_path_secrecy_threshold,
+        version,
     );
     let rounding_time = timer.elapsed();
     let validator_consensus_keys: Vec<bls12381::PublicKey> = next_validators
@@ -127,7 +137,7 @@ pub fn build_dkg_pvss_config(
     };
 
     DKGPvssConfig::new(
-        cur_epoch,
+        dealer_epoch,
         wconfig,
         fast_wconfig,
         pp,
@@ -176,17 +186,28 @@ pub struct DealtSecretKeyShares {
     pub fast: Option<<WTrx as Transcript>::DealtSecretKeyShare>,
 }
 
-impl DKGTrait for RealDKG {
-    type DealerPrivateKey = <WTrx as Transcript>::SigningSecretKey;
-    type DealtPubKeyShare = DealtPubKeyShares;
-    type DealtSecret = <WTrx as Transcript>::DealtSecretKey;
-    type DealtSecretShare = DealtSecretKeyShares;
-    type InputSecret = <WTrx as Transcript>::InputSecret;
-    type NewValidatorDecryptKey = <WTrx as Transcript>::DecryptPrivKey;
-    type PublicParams = RealDKGPublicParams;
-    type Transcript = Transcripts;
+/// Resolve from the transcript's persistent creation time, including after restart
+/// beyond the activation time. Uninitialized/unregistered forks preserve legacy rules.
+fn rounding_version_for_session(
+    session_start_time_us: u64,
+    hardforks: Option<&ConsensusHardforks>,
+) -> RoundingVersion {
+    if hardforks.is_some_and(|forks| {
+        forks.is_active(ConsensusHardfork::ConsensusDkgRounding, session_start_time_us)
+    }) {
+        RoundingVersion::Conservative
+    } else {
+        RoundingVersion::Legacy
+    }
+}
 
-    fn new_public_params(dkg_session_metadata: &DKGSessionMetadata) -> RealDKGPublicParams {
+impl RealDKG {
+    /// Construct parameters using a rule already resolved from the session. This
+    /// entry point also allows tests to avoid mutating the global hardfork registry.
+    pub fn new_public_params_with_rounding_version(
+        dkg_session_metadata: &DKGSessionMetadata,
+        version: RoundingVersion,
+    ) -> RealDKGPublicParams {
         let randomness_config = dkg_session_metadata
             .randomness_config_derived()
             .unwrap_or_else(OnChainRandomnessConfig::default_enabled);
@@ -204,6 +225,7 @@ impl DKGTrait for RealDKG {
             reconstruct_threshold,
             maybe_fast_path_secrecy_threshold,
             &dkg_session_metadata.target_validator_consensus_infos_cloned(),
+            version,
         );
         let verifier = ValidatorVerifier::new(dkg_session_metadata.dealer_consensus_infos_cloned());
         RealDKGPublicParams {
@@ -211,6 +233,35 @@ impl DKGTrait for RealDKG {
             pvss_config,
             verifier: verifier.into(),
         }
+    }
+}
+
+impl DKGTrait for RealDKG {
+    type DealerPrivateKey = <WTrx as Transcript>::SigningSecretKey;
+    type DealtPubKeyShare = DealtPubKeyShares;
+    type DealtSecret = <WTrx as Transcript>::DealtSecretKey;
+    type DealtSecretShare = DealtSecretKeyShares;
+    type InputSecret = <WTrx as Transcript>::InputSecret;
+    type NewValidatorDecryptKey = <WTrx as Transcript>::DecryptPrivKey;
+    type PublicParams = RealDKGPublicParams;
+    type Transcript = Transcripts;
+
+    fn new_public_params(
+        dkg_session_metadata: &DKGSessionMetadata,
+        session_start_time_us: u64,
+    ) -> RealDKGPublicParams {
+        let version = rounding_version_for_session(session_start_time_us, consensus_hardforks());
+        let params = Self::new_public_params_with_rounding_version(dkg_session_metadata, version);
+        tracing::info!(
+            dealer_epoch = dkg_session_metadata.dealer_epoch,
+            session_start_time_us,
+            rounding_version = ?version,
+            threshold = params.pvss_config.wconfig.get_threshold_weight(),
+            weights = ?params.pvss_config.rounding_summary.output.validator_weights,
+            fast_threshold = ?params.pvss_config.fast_wconfig.as_ref().map(|config| config.get_threshold_weight()),
+            "DKG session rounding selected",
+        );
+        params
     }
 
     fn aggregate_input_secret(secrets: Vec<Self::InputSecret>) -> Self::InputSecret {

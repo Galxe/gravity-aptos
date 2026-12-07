@@ -308,7 +308,7 @@ impl<DKG: DKGTrait> DKGManager<DKG> {
             randomness_config = dkg_session_metadata.randomness_config,
             "[DKG] Deal transcript started.",
         );
-        let public_params = DKG::new_public_params(dkg_session_metadata);
+        let public_params = DKG::new_public_params(dkg_session_metadata, start_time_us);
         if let Some(summary) = public_params.rounding_summary() {
             info!(
                 epoch = self.epoch_state.epoch,

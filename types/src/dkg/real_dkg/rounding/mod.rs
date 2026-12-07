@@ -49,7 +49,7 @@ pub fn total_weight_upper_bound(
 
 #[derive(Clone, Debug)]
 pub struct DKGRounding {
-    /// Currently either "binary_search" or "infallible".
+    /// The legacy search/fallback or the conservative session-versioned method.
     pub rounding_method: String,
     pub profile: DKGRoundingProfile,
     pub wconfig: WeightedConfig,
@@ -57,7 +57,62 @@ pub struct DKGRounding {
     pub rounding_error: Option<String>,
 }
 
+/// Consensus-selected rounding semantics. This is not part of session serialization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoundingVersion {
+    /// Preserve the exact historical optimized/fallback calculation.
+    Legacy,
+    /// Avoid the optimized candidate whose ratio omits integer-threshold overhead.
+    Conservative,
+}
+
 impl DKGRounding {
+    /// Explicit version entry point; callers must select from the DKG session,
+    /// never from the current process epoch or wall clock.
+    pub fn new_with_version(
+        validator_stakes: &Vec<u64>,
+        secrecy_threshold_in_stake_ratio: U64F64,
+        reconstruct_threshold_in_stake_ratio: U64F64,
+        fast_secrecy_threshold_in_stake_ratio: Option<U64F64>,
+        version: RoundingVersion,
+    ) -> Self {
+        if version == RoundingVersion::Legacy {
+            return Self::new(
+                validator_stakes,
+                secrecy_threshold_in_stake_ratio,
+                reconstruct_threshold_in_stake_ratio,
+                fast_secrecy_threshold_in_stake_ratio,
+            );
+        }
+
+        let profile = DKGRoundingProfile::infallible(
+            validator_stakes,
+            secrecy_threshold_in_stake_ratio,
+            reconstruct_threshold_in_stake_ratio,
+            fast_secrecy_threshold_in_stake_ratio,
+        );
+        let weights = profile
+            .validator_weights
+            .iter()
+            .map(|w| *w as usize)
+            .collect::<Vec<_>>();
+        let wconfig = WeightedConfig::new(
+            profile.reconstruct_threshold_in_weights as usize,
+            weights.clone(),
+        )
+        .unwrap();
+        let fast_wconfig = profile
+            .fast_reconstruct_threshold_in_weights
+            .map(|threshold| WeightedConfig::new(threshold as usize, weights.clone()).unwrap());
+        Self {
+            rounding_method: "infallible_session_v1".to_string(),
+            profile,
+            wconfig,
+            fast_wconfig,
+            rounding_error: None,
+        }
+    }
+
     pub fn new(
         validator_stakes: &Vec<u64>,
         secrecy_threshold_in_stake_ratio: U64F64,

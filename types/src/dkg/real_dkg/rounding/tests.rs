@@ -400,3 +400,76 @@ fn get_sub_total(vals: &[u64], subset: u64) -> u64 {
         .map(|(idx, &val)| val * ((subset >> idx) & 1))
         .sum()
 }
+
+#[test]
+fn conservative_session_rounding_preserves_subset_privacy_and_liveness() {
+    use super::RoundingVersion;
+    let cases = [
+        vec![1_000_000, 1_000_000, 700_000, 1_300_000],
+        vec![1, 1, 1, 1],
+        vec![1, 2, 3, 4],
+        vec![1, 1, 4],
+        vec![1, 2, 3, 4, 5, 6, 7, 8],
+    ];
+    for stakes in cases {
+        let total = stakes.iter().sum::<u64>() as u128;
+        for fast in [None, Some(*DEFAULT_FAST_PATH_SECRECY_THRESHOLD)] {
+            let result = DKGRounding::new_with_version(
+                &stakes,
+                *DEFAULT_SECRECY_THRESHOLD,
+                *DEFAULT_RECONSTRUCT_THRESHOLD,
+                fast,
+                RoundingVersion::Conservative,
+            );
+            let profile = &result.profile;
+            assert_eq!(result.fast_wconfig.is_some(), fast.is_some());
+            assert!(
+                profile.reconstruct_threshold_in_weights
+                    <= profile.validator_weights.iter().sum::<u64>()
+            );
+            for subset in 0..(1 << stakes.len()) {
+                let power = get_sub_total(&stakes, subset) as u128;
+                let weight = get_sub_total(&profile.validator_weights, subset);
+                // Independent rational comparisons avoid repeating the production
+                // fixed-point candidate validation that caused the incident.
+                if 2 * power <= total {
+                    assert!(weight < profile.reconstruct_threshold_in_weights);
+                }
+                if 3 * power > 2 * total {
+                    assert!(weight >= profile.reconstruct_threshold_in_weights);
+                }
+                if let Some(threshold) = profile.fast_reconstruct_threshold_in_weights {
+                    if 3 * power <= 2 * total {
+                        assert!(weight < threshold);
+                    }
+                    if power == total {
+                        assert!(weight >= threshold);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn legacy_session_rounding_keeps_the_original_four_of_four_profile() {
+    use super::RoundingVersion;
+    let stakes = vec![1_000_000, 1_000_000, 700_000, 1_300_000];
+    let legacy = DKGRounding::new_with_version(
+        &stakes,
+        *DEFAULT_SECRECY_THRESHOLD,
+        *DEFAULT_RECONSTRUCT_THRESHOLD,
+        Some(*DEFAULT_FAST_PATH_SECRECY_THRESHOLD),
+        RoundingVersion::Legacy,
+    );
+    let original = DKGRounding::new(
+        &stakes,
+        *DEFAULT_SECRECY_THRESHOLD,
+        *DEFAULT_RECONSTRUCT_THRESHOLD,
+        Some(*DEFAULT_FAST_PATH_SECRECY_THRESHOLD),
+    );
+    assert_eq!(legacy.wconfig, original.wconfig);
+    assert_eq!(legacy.fast_wconfig, original.fast_wconfig);
+    assert_eq!(legacy.profile.validator_weights, vec![1, 1, 1, 1]);
+    assert_eq!(legacy.wconfig.get_threshold_weight(), 4);
+}

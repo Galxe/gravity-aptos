@@ -60,12 +60,16 @@ pub enum ConsensusHardfork {
     /// Activates `epoch_block_info` field in `BlockInfo` BCS serialization.
     /// Before this fork: 7-field format. After: 8-field format.
     ConsensusAlpha,
+    /// Conservative DKG rounding, selected by the persistent session creation time.
+    /// Independent of Alpha; absent registration keeps legacy transcript semantics.
+    ConsensusDkgRounding,
 }
 
 impl std::fmt::Display for ConsensusHardfork {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             ConsensusHardfork::ConsensusAlpha => write!(f, "ConsensusAlpha"),
+            ConsensusHardfork::ConsensusDkgRounding => write!(f, "ConsensusDkgRounding"),
         }
     }
 }
@@ -255,6 +259,22 @@ pub fn consensus_hardforks() -> Option<&'static ConsensusHardforks> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_dkg_rounding_timestamp_is_independent_and_defaults_to_never() {
+        let mut hardforks = ConsensusHardforks::new();
+        let dkg = ConsensusHardfork::ConsensusDkgRounding;
+        assert_eq!(hardforks.condition(dkg), ForkCondition::Never);
+        assert!(!hardforks.is_active(dkg, u64::MAX));
+        hardforks.insert(ConsensusHardfork::ConsensusAlpha, ForkCondition::Timestamp(0));
+        assert!(!hardforks.is_active(dkg, u64::MAX));
+        hardforks.insert(dkg, ForkCondition::Epoch(0));
+        assert!(!hardforks.is_active(dkg, u64::MAX));
+        hardforks.insert(dkg, ForkCondition::Timestamp(1_000_000));
+        assert!(!hardforks.is_active(dkg, 999_999));
+        assert!(hardforks.is_active(dkg, 1_000_000));
+        assert!(hardforks.is_active(dkg, 1_000_001));
+    }
 
     #[test]
     fn test_fork_condition_timestamp() {
