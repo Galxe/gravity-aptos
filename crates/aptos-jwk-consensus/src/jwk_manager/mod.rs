@@ -443,6 +443,12 @@ impl JWKManager {
         let state = self.states_by_issuer.entry(issuer.clone()).or_default();
         match &state.consensus_state {
             ConsensusState::InProgress { my_proposal, .. } => {
+                ensure!(
+                    update.update == my_proposal.observed,
+                    "QC update does not match the current proposal for issuer {:?}",
+                    String::from_utf8_lossy(&issuer)
+                );
+
                 //TODO: counters
                 let txn = ValidatorTransaction::ObservedJWKUpdate(update.clone());
                 let vtxn_guard =
