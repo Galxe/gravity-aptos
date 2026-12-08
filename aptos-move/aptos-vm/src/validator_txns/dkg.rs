@@ -98,7 +98,10 @@ impl AptosVM {
         }
 
         // Deserialize transcript and verify it.
-        let pub_params = DefaultDKG::new_public_params(&in_progress_session_state.metadata);
+        let pub_params = DefaultDKG::new_public_params(
+            &in_progress_session_state.metadata,
+            in_progress_session_state.start_time_us,
+        );
         let transcript = bcs::from_bytes::<<DefaultDKG as DKGTrait>::Transcript>(
             dkg_node.transcript_bytes.as_slice(),
         )

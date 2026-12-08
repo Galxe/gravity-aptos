@@ -492,7 +492,12 @@ pub trait DKGTrait: Debug {
     type DealtPubKeyShare;
     type NewValidatorDecryptKey: Uniform;
 
-    fn new_public_params(dkg_session_metadata: &DKGSessionMetadata) -> Self::PublicParams;
+    /// The creation time must come from the persisted DKG session or its start event,
+    /// never the current clock or the block that happens to recover the transcript.
+    fn new_public_params(
+        dkg_session_metadata: &DKGSessionMetadata,
+        session_start_time_us: u64,
+    ) -> Self::PublicParams;
     fn aggregate_input_secret(secrets: Vec<Self::InputSecret>) -> Self::InputSecret;
     fn dealt_secret_from_input(
         pub_params: &Self::PublicParams,

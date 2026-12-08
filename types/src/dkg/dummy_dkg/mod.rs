@@ -23,7 +23,10 @@ impl DKGTrait for DummyDKG {
     type PublicParams = DKGSessionMetadata;
     type Transcript = DummyDKGTranscript;
 
-    fn new_public_params(dkg_session_metadata: &DKGSessionMetadata) -> Self::PublicParams {
+    fn new_public_params(
+        dkg_session_metadata: &DKGSessionMetadata,
+        _session_start_time_us: u64,
+    ) -> Self::PublicParams {
         dkg_session_metadata.clone()
     }
 
