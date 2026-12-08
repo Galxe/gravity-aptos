@@ -56,8 +56,14 @@ fn session_rounding_defaults_to_legacy_and_uses_persistent_creation_time() {
         RoundingVersion::Legacy,
     );
     // Alpha or an epoch cannot accidentally activate this separate timestamp gate.
-    forks.insert(ConsensusHardfork::ConsensusAlpha, ForkCondition::Timestamp(0));
-    forks.insert(ConsensusHardfork::ConsensusDkgRounding, ForkCondition::Epoch(0));
+    forks.insert(
+        ConsensusHardfork::ConsensusAlpha,
+        ForkCondition::Timestamp(0),
+    );
+    forks.insert(
+        ConsensusHardfork::ConsensusDkgRounding,
+        ForkCondition::Epoch(0),
+    );
     assert_eq!(
         rounding_version_for_session(u64::MAX, Some(&forks)),
         RoundingVersion::Legacy,
@@ -91,13 +97,15 @@ fn legacy_transcript_recovers_after_rounding_activation() {
         // Deliberately unrelated to the timestamp boundary: choosing by epoch
         // would reinterpret this legacy session after restart.
         let (metadata, keys) = metadata_and_keys(500, fast);
-        let original = RealDKG::new_public_params_with_rounding_version(
-            &metadata,
-            RoundingVersion::Legacy,
-        );
+        let original =
+            RealDKG::new_public_params_with_rounding_version(&metadata, RoundingVersion::Legacy);
         assert_eq!(original.pvss_config.wconfig.get_threshold_weight(), 4);
         assert_eq!(
-            original.pvss_config.rounding_summary.output.validator_weights,
+            original
+                .pvss_config
+                .rounding_summary
+                .output
+                .validator_weights,
             vec![1, 1, 1, 1],
         );
         let mut rng = StdRng::from_seed([0x31; 32]);
@@ -121,13 +129,21 @@ fn legacy_transcript_recovers_after_rounding_activation() {
         assert_eq!(original.pvss_config, recovered.pvss_config);
         let transcript: Transcripts = bcs::from_bytes(&restored.transcript).unwrap();
         RealDKG::verify_transcript(&recovered, &transcript).unwrap();
-        let shares = keys.iter().enumerate().map(|(i, key)| {
-            let decrypt_key = maybe_dk_from_bls_sk(key).unwrap();
-            let (share, _) = RealDKG::decrypt_secret_share_from_transcript(
-                &recovered, &transcript, i as u64, &decrypt_key,
-            ).unwrap();
-            (i as u64, share)
-        }).collect();
+        let shares = keys
+            .iter()
+            .enumerate()
+            .map(|(i, key)| {
+                let decrypt_key = maybe_dk_from_bls_sk(key).unwrap();
+                let (share, _) = RealDKG::decrypt_secret_share_from_transcript(
+                    &recovered,
+                    &transcript,
+                    i as u64,
+                    &decrypt_key,
+                )
+                .unwrap();
+                (i as u64, share)
+            })
+            .collect();
         assert_eq!(
             RealDKG::reconstruct_secret_from_shares(&recovered, shares).unwrap(),
             RealDKG::dealt_secret_from_input(&original, &secret),
@@ -136,15 +152,24 @@ fn legacy_transcript_recovers_after_rounding_activation() {
 }
 
 #[test]
-fn conservative_session_transcript_recovers_and_three_validators_reconstruct() {
+fn conservative_slow_only_session_recovers_and_three_validators_reconstruct() {
+    assert_conservative_slow_path_recovers(false);
+}
+
+#[test]
+fn conservative_v2_session_recovers_and_three_validators_reconstruct_on_slow_path() {
+    // The SDK does not enable fast randomness at runtime, even when V2 session
+    // metadata includes a fast transcript. Reconstruction must use only slow shares.
+    assert_conservative_slow_path_recovers(true);
+}
+
+fn assert_conservative_slow_path_recovers(fast: bool) {
     let mut forks = ConsensusHardforks::new();
     forks.insert(
         ConsensusHardfork::ConsensusDkgRounding,
         ForkCondition::Timestamp(10),
     );
-    // Use the actual V2 configuration, with the fast path enabled. Three nodes
-    // must reconstruct on the main path even when they cannot use the fast path.
-    let (metadata, keys) = metadata_and_keys(1, true);
+    let (metadata, keys) = metadata_and_keys(1, fast);
     let session_start_time_us = 10;
     let version = rounding_version_for_session(session_start_time_us, Some(&forks));
     let params = RealDKG::new_public_params_with_rounding_version(&metadata, version);
@@ -153,9 +178,11 @@ fn conservative_session_transcript_recovers_and_three_validators_reconstruct() {
         vec![6, 6, 4, 8],
     );
     assert_eq!(params.pvss_config.wconfig.get_threshold_weight(), 14);
+    assert_eq!(params.pvss_config.fast_wconfig.is_some(), fast);
     let mut rng = StdRng::from_seed([0x32; 32]);
     let secret = <RealDKG as DKGTrait>::InputSecret::generate(&mut rng);
     let transcript = RealDKG::generate_transcript(&mut rng, &params, &secret, 0, &keys[0]);
+    assert_eq!(transcript.fast.is_some(), fast);
     let session = crate::dkg::DKGSessionState {
         metadata,
         start_time_us: session_start_time_us,
@@ -168,14 +195,26 @@ fn conservative_session_transcript_recovers_and_three_validators_reconstruct() {
         &restored.metadata,
         rounding_version_for_session(restored.start_time_us, Some(&forks)),
     );
+    assert_eq!(params.pvss_config, recovered.pvss_config);
+    assert_eq!(transcript.fast.is_some(), fast);
     RealDKG::verify_transcript(&recovered, &transcript).unwrap();
     for missing in 0..4 {
-        let shares = keys.iter().enumerate().filter(|(i, _)| *i != missing).map(|(i, key)| {
-            let (share, _) = RealDKG::decrypt_secret_share_from_transcript(
-                &recovered, &transcript, i as u64, &maybe_dk_from_bls_sk(key).unwrap(),
-            ).unwrap();
-            (Player { id: i }, share.main)
-        }).collect();
+        let shares = keys
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != missing)
+            .map(|(i, key)| {
+                let (share, _) = RealDKG::decrypt_secret_share_from_transcript(
+                    &recovered,
+                    &transcript,
+                    i as u64,
+                    &maybe_dk_from_bls_sk(key).unwrap(),
+                )
+                .unwrap();
+                assert_eq!(share.fast.is_some(), fast);
+                (Player { id: i }, share.main)
+            })
+            .collect();
         assert_eq!(
             <WTrx as Transcript>::DealtSecretKey::reconstruct(
                 &recovered.pvss_config.wconfig,
@@ -217,13 +256,21 @@ fn conservative_fast_path_transcript_recovers() {
     let transcript: Transcripts = bcs::from_bytes(&restored.transcript).unwrap();
     assert!(transcript.fast.is_some());
     RealDKG::verify_transcript(&recovered, &transcript).unwrap();
-    let shares = keys.iter().enumerate().map(|(i, key)| {
-        let (share, _) = RealDKG::decrypt_secret_share_from_transcript(
-            &recovered, &transcript, i as u64, &maybe_dk_from_bls_sk(key).unwrap(),
-        ).unwrap();
-        assert!(share.fast.is_some());
-        (i as u64, share)
-    }).collect();
+    let shares = keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| {
+            let (share, _) = RealDKG::decrypt_secret_share_from_transcript(
+                &recovered,
+                &transcript,
+                i as u64,
+                &maybe_dk_from_bls_sk(key).unwrap(),
+            )
+            .unwrap();
+            assert!(share.fast.is_some());
+            (i as u64, share)
+        })
+        .collect();
     // The helper reconstructs and compares both main and fast-path secrets.
     assert_eq!(
         RealDKG::reconstruct_secret_from_shares(&recovered, shares).unwrap(),

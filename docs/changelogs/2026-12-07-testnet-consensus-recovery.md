@@ -14,6 +14,16 @@ The `aptos-node` baseline is a64f8adc274bf2681df796766ef9a5b195fee44b. Its optim
 - F1: Reversed inbound queue timestamps produce zero diagnostic delay without aborting message processing.
 - No production activation timestamp is selected; absent configuration remains Never. No session, contract ABI or BCS layout changes.
 
+The rounding fix targets the slow (main) randomness path. The SDK currently
+returns `None` for the runtime fast randomness configuration; this change does
+not enable it or introduce a separate fast-path algorithm. V2 DKG metadata can
+still include a fast transcript even when the SDK does not run fast randomness.
+Both transcript configurations use the same rounded validator weights, so their
+numeric weights can change together after activation; unchanged fast weights
+are not a compatibility guarantee. Existing fast transcript tests only check
+compatibility. Acceptance is reconstruction and session recovery on the slow
+path, with V2 metadata and with metadata that has no fast transcript.
+
 ## 3. Research, Findings, and Architecture Decision
 
 Reuse `api-types::on_chain_config::consensus_hardfork` and the SDK chain-spec initialization. Preserve the complete legacy `DKGRounding::new` implementation. Add an explicit algorithm selector for focused tests and use infallible construction only after the independent timestamp gate. A new contract config variant was considered but is unnecessary with the existing approved chain-spec framework. External research is unnecessary for this local integration of existing algorithms and lifecycle.
@@ -26,7 +36,7 @@ Add ConsensusDkgRounding to the shared fork identifiers. In `RealDKG`, derive th
 
 - [x] Add independent timestamp fork and deterministic version selection.
 - [x] Preserve legacy calculation; introduce conservative constructor.
-- [x] Add transcript generation/serialization/recovery and subset invariant tests, including fast path.
+- [x] Add slow transcript generation/serialization/recovery and subset invariant tests; retain fast transcript compatibility coverage.
 - [x] Port inbound timestamp guard and tests, including continued delivery of a subsequent message.
 - [x] Run focused hardfork, DKG types and network package tests and record results.
 - [x] Finish the additional DKG runtime consumer test suite.
@@ -41,6 +51,11 @@ Unit tests use explicit local fork containers, not reinitialization of the globa
 
 The user requested applying the reviewed fixes to current SDK main and gaptos aptos-node, then explicitly selected the existing SDK hardfork framework and timestamp activation. The persistent session creation time is used instead of local wall clock or the current block timestamp. The parent assigned this repository implementation with Never as the default and no production activation value. The implementation was validated locally first. The user subsequently requested PR publication; deployment and activation remain outside this change.
 
+The user clarified that only the slow path needs fixing because fast randomness
+is not enabled. The SDK runtime already enforces this. Preserve V2 metadata
+compatibility without changing the chain configuration or splitting the shared
+rounding calculation into separate slow and fast algorithms.
+
 ## 7. Outcome and Evidence
 
 Implemented the independent ConsensusDkgRounding identifier, timestamp-selected rounding, mandatory session-time trait parameter, all gaptos consumers, conservative constructor and the exact checked_sub network guard from a9914303 plus message delivery coverage. Legacy DKGRounding::new and all serialized session/metadata structures remain unchanged. Public-parameter construction logs non-secret dealer_epoch, session_start_time_us, rounding_version, weights, main threshold and optional fast threshold as `DKG session rounding selected`, including during recovery.
@@ -54,6 +69,14 @@ Focused validation on the installed Rust 1.86.0 toolchain:
 - `cargo test -p aptos-types --lib dkg::real_dkg::recovery_tests --locked`: 4 passed after strengthening the 3-of-4 test to use actual V2 parameters with fast path enabled while reconstructing on the main path.
 - `cargo check -p aptos-vm -p aptos-consensus --lib --locked`: blocked by existing libz-sys 1.1.13 native C compilation on the installed macOS SDK: its `fdopen` macro conflicts with the SDK stdio declaration. That standalone command did not verify these packages. The subsequent SDK joint build compiled these modified VM and consensus packages successfully from a local Git snapshot, and all 61 gravity_node tests passed on Rust 1.93.0.
 - `git diff --check`: passed.
+
+Slow-scope follow-up on 2026-12-08: reran
+`cargo test -p aptos-types --lib dkg::real_dkg:: --locked` with 15 passed and
+0 failed. The added no-fast metadata case asserts that fast config, transcript
+and shares remain absent; both metadata variants recover serialized sessions
+and reconstruct the slow secret with each of the four validators omitted in
+turn. This follow-up changes only tests and documentation, so the previously
+validated production code and dependency pins remain unchanged.
 
 An initial offline run was blocked by an uncached existing git submodule dependency; retry with network enabled resolved it. No toolchain was installed. Existing dependency/compiler warnings remain. `make lint-fix` is unavailable because the repository has no Makefile; no substitute lint command was run.
 
