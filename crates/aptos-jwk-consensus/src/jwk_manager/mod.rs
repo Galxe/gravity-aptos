@@ -1,13 +1,15 @@
 // Copyright © Aptos Foundation
 // SPDX-License-Identifier: Apache-2.0
 
+pub mod oracle_recovery;
+
 use crate::{
     jwk_observer::JWKObserver,
     network::IncomingRpcRequest,
     types::{JWKConsensusMsg, ObservedUpdate, ObservedUpdateResponse},
     update_certifier::TUpdateCertifier,
 };
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use aptos_channels::{aptos_channel, message_queues::QueueStyle};
 use aptos_crypto::{bls12381::PrivateKey, SigningKey};
 use aptos_logger::{debug, error, info, warn};
@@ -18,6 +20,7 @@ use aptos_types::{
         jwk::JWKMoveStruct, AllProvidersJWKs, Issuer, OIDCProvider, ObservedJWKs,
         ObservedJWKsUpdated, ProviderJWKs, QuorumCertifiedUpdate, SupportedOIDCProviders,
     },
+    move_any::Any as MoveAny,
     validator_txn::{Topic, ValidatorTransaction},
 };
 use aptos_validator_transaction_pool::{TxnGuard, VTxnPoolState};
@@ -26,15 +29,12 @@ use futures_util::{
     future::{join_all, AbortHandle},
     FutureExt, StreamExt,
 };
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 /// `JWKManager` executes per-issuer JWK consensus sessions
 /// and updates validator txn pool with quorum-certified JWK updates.
 pub struct JWKManager {
+    applied_recovery_generation: u64,
     /// Some useful metadata.
     my_addr: AccountAddress,
     epoch_state: Arc<EpochState>,
@@ -69,6 +69,7 @@ impl JWKManager {
     ) -> Self {
         let (qc_update_tx, qc_update_rx) = aptos_channel::new(QueueStyle::KLAST, 1, None);
         Self {
+            applied_recovery_generation: 0,
             consensus_key,
             my_addr,
             epoch_state,
@@ -99,12 +100,25 @@ impl JWKManager {
         let (local_observation_tx, mut local_observation_rx) =
             aptos_channel::new(QueueStyle::KLAST, 100, None);
 
-        self.jwk_observers = oidc_providers
-            .unwrap_or_default()
-            .into_provider_vec()
+        let providers = oidc_providers.unwrap_or_default().into_provider_vec();
+        let oracle_issuers = providers
+            .iter()
+            .filter_map(|provider| {
+                Self::extract_source_key(&provider.name)
+                    .map(|source| (provider.name.clone(), source))
+            })
+            .collect::<Vec<_>>();
+        let mut recovery = oracle_recovery::subscribe();
+        recovery.mark_changed();
+
+        self.jwk_observers = providers
             .into_iter()
             .filter_map(|provider| {
-                let OIDCProvider { name, config_url, onchain_nonce } = provider;
+                let OIDCProvider {
+                    name,
+                    config_url,
+                    onchain_nonce: _,
+                } = provider;
                 let maybe_issuer = String::from_utf8(name);
                 let maybe_config_url = String::from_utf8(config_url);
                 match (maybe_issuer, maybe_config_url) {
@@ -131,8 +145,17 @@ impl JWKManager {
 
         while !self.stopped {
             let handle_result = tokio::select! {
+                changed = recovery.changed() => {
+                    if changed.is_err() {
+                        return;
+                    }
+                    self.apply_oracle_progress(&recovery.borrow_and_update(), &oracle_issuers)
+                },
                 jwk_updated = jwk_updated_rx.select_next_some() => {
-                    let ObservedJWKsUpdated { jwks, .. } = jwk_updated;
+                    let ObservedJWKsUpdated { mut jwks, .. } = jwk_updated;
+                    if oracle_recovery::current().generation != 0 {
+                        jwks.entries.retain(|provider| Self::extract_source_key(&provider.issuer).is_none());
+                    }
                     self.reset_with_on_chain_state(jwks)
                 },
                 (_sender, msg) = rpc_req_rx.select_next_some() => {
@@ -157,6 +180,32 @@ impl JWKManager {
                 );
             }
         }
+    }
+
+    fn apply_oracle_progress(
+        &mut self,
+        progress: &oracle_recovery::RecoveryState,
+        issuers: &[(Issuer, (u32, u64))],
+    ) -> Result<()> {
+        if progress.generation != 0 && !progress.ready {
+            return Ok(());
+        }
+        for (issuer, source) in issuers {
+            if let Some(nonce) = progress.committed_nonce(*source) {
+                let state = self.states_by_issuer.entry(issuer.clone()).or_default();
+                if nonce > state.convert_oracle_nonce()? {
+                    state.refresh_committed_oracle_progress(issuer, nonce)?;
+                }
+            }
+        }
+        if self.applied_recovery_generation != progress.generation {
+            self.applied_recovery_generation = progress.generation;
+            info!(
+                generation = progress.generation,
+                "oracle recovery snapshot applied; signing ready"
+            );
+        }
+        Ok(())
     }
 
     async fn tear_down(&mut self, ack_tx: Option<oneshot::Sender<()>>) -> Result<()> {
@@ -185,9 +234,17 @@ impl JWKManager {
             observed_nonce = ?observed_nonce,
             "Processing new observation."
         );
+        let recovery = observed_nonce.map(|_| oracle_recovery::current());
         let state = self.states_by_issuer.entry(issuer.clone()).or_default();
+        if let Some(recovery) = &recovery {
+            let source = Self::extract_source_key(&issuer)
+                .ok_or_else(|| anyhow!("Oracle observation has an invalid source identity"))?;
+            if let Some(nonce) = recovery.signing_nonce(source, self.applied_recovery_generation)? {
+                state.refresh_committed_oracle_progress(&issuer, nonce)?;
+            }
+        }
         state.observed = Some(jwks.clone());
-        
+
         // Determine if update is needed based on source type
         let needs_update = match observed_nonce {
             Some(nonce) => {
@@ -204,17 +261,20 @@ impl JWKManager {
                     );
                 }
                 should_update
-            }
+            },
             None => {
                 // For JWK sources (https://): compare full jwks content
                 state.observed.as_ref() != state.on_chain.as_ref().map(ProviderJWKs::jwks)
-            }
+            },
         };
-        
+
         if needs_update {
             let observed = ProviderJWKs {
                 issuer: issuer.clone(),
-                version: state.on_chain_version() + 1,
+                version: state
+                    .on_chain_version()
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow!("JWK proposal version overflow"))?,
                 jwks,
             };
             let signature = self
@@ -245,20 +305,11 @@ impl JWKManager {
     /// - Full URI: "gravity://0/1/events?portal=..."
     /// - Simplified: "gravity://0/1"
     fn extract_source_key(issuer: &Issuer) -> Option<(u32, u64)> {
-        let issuer_str = String::from_utf8(issuer.clone()).ok()?;
-        if !issuer_str.starts_with("gravity://") {
-            return None;
-        }
-        let rest = &issuer_str[10..]; // skip "gravity://"
-        let parts: Vec<&str> = rest.split('/').collect();
-        if parts.len() >= 2 {
-            let source_type: u32 = parts[0].parse().ok()?;
-            // Handle case where source_id might have query params attached
-            let source_id: u64 = parts[1].split('?').next()?.parse().ok()?;
-            Some((source_type, source_id))
-        } else {
-            None
-        }
+        let uri = std::str::from_utf8(issuer)
+            .ok()?
+            .strip_prefix("gravity://")?;
+        let mut parts = uri.split(['/', '?']);
+        Some((parts.next()?.parse().ok()?, parts.next()?.parse().ok()?))
     }
 
     /// Invoked on start, or on on-chain JWK updated event.
@@ -322,7 +373,7 @@ impl JWKManager {
                         );
                     }
                     incoming_issuer.clone()
-                }
+                },
             };
 
             let locally_cached = self
@@ -349,10 +400,9 @@ impl JWKManager {
                 let mut updated_jwks = on_chain_provider_jwks.clone();
                 updated_jwks.issuer = target_issuer.clone();
 
-                let old_value = self.states_by_issuer.insert(
-                    target_issuer.clone(),
-                    PerProviderState::new(updated_jwks),
-                );
+                let old_value = self
+                    .states_by_issuer
+                    .insert(target_issuer.clone(), PerProviderState::new(updated_jwks));
                 let op = if old_value.is_some() {
                     "update"
                 } else {
@@ -381,16 +431,24 @@ impl JWKManager {
         } = rpc_req;
         match msg {
             JWKConsensusMsg::ObservationRequest(request) => {
+                let source = Self::extract_source_key(&request.issuer);
+                let progress = oracle_recovery::current();
                 let state = self.states_by_issuer.entry(request.issuer).or_default();
                 let response: Result<JWKConsensusMsg> = match &state.consensus_state {
                     ConsensusState::NotStarted => Err(anyhow!("observed update unavailable")),
                     ConsensusState::InProgress { my_proposal, .. }
-                    | ConsensusState::Finished { my_proposal, .. } => Ok(
-                        JWKConsensusMsg::ObservationResponse(ObservedUpdateResponse {
-                            epoch: self.epoch_state.epoch,
-                            update: my_proposal.clone(),
+                    | ConsensusState::Finished { my_proposal, .. } => progress
+                        .check_proposal(
+                            source,
+                            self.applied_recovery_generation,
+                            my_proposal.observed.version,
+                        )
+                        .map(|()| {
+                            JWKConsensusMsg::ObservationResponse(ObservedUpdateResponse {
+                                epoch: self.epoch_state.epoch,
+                                update: my_proposal.clone(),
+                            })
                         }),
-                    ),
                 };
                 response_sender.send(response);
                 Ok(())
@@ -404,6 +462,14 @@ impl JWKManager {
     /// Triggered once the `update_certifier` produced a quorum-certified update.
     pub fn process_quorum_certified_update(&mut self, update: QuorumCertifiedUpdate) -> Result<()> {
         let issuer = update.update.issuer.clone();
+        // Keep the read guard through pool insertion so persistence cannot
+        // advance between checking the proposal and publishing the certificate.
+        let progress = oracle_recovery::current();
+        progress.check_proposal(
+            Self::extract_source_key(&issuer),
+            self.applied_recovery_generation,
+            update.update.version,
+        )?;
         info!(
             epoch = self.epoch_state.epoch,
             issuer = String::from_utf8(issuer.clone()).ok(),
@@ -413,6 +479,12 @@ impl JWKManager {
         let state = self.states_by_issuer.entry(issuer.clone()).or_default();
         match &state.consensus_state {
             ConsensusState::InProgress { my_proposal, .. } => {
+                ensure!(
+                    update.update == my_proposal.observed,
+                    "QC update does not match the current proposal for issuer {:?}",
+                    String::from_utf8_lossy(&issuer)
+                );
+
                 //TODO: counters
                 let txn = ValidatorTransaction::ObservedJWKUpdate(update.clone());
                 let vtxn_guard =
@@ -558,20 +630,44 @@ impl PerProviderState {
             .map_or(0, |provider_jwks| provider_jwks.version)
     }
 
+    fn refresh_committed_oracle_progress(&mut self, issuer: &Issuer, nonce: u128) -> Result<()> {
+        let cached_nonce = self.convert_oracle_nonce()?;
+        ensure!(
+            nonce >= cached_nonce,
+            "Persisted Oracle progress {nonce} is behind subscriber progress {cached_nonce}"
+        );
+        if nonce > cached_nonce {
+            let version = u64::try_from(nonce)
+                .context("Committed Oracle nonce exceeds the JWK version range")?;
+            *self = Self::new(ProviderJWKs {
+                issuer: issuer.clone(),
+                version,
+                jwks: vec![JWKMoveStruct {
+                    variant: MoveAny {
+                        type_name: "nonce".to_string(),
+                        data: nonce.to_be_bytes().to_vec(),
+                    },
+                }],
+            });
+        }
+        Ok(())
+    }
+
     pub fn convert_oracle_nonce(&self) -> anyhow::Result<u128> {
         let provider_jwks = match self.on_chain.as_ref() {
             Some(jwks) => jwks,
             None => return Ok(0),
         };
 
-        let jwk = provider_jwks.jwks.first().ok_or_else(|| {
-            anyhow::anyhow!("No JWK entries to convert oracle nonce")
-        })?;
+        let jwk = provider_jwks
+            .jwks
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("No JWK entries to convert oracle nonce"))?;
 
         let data = jwk.variant.data.as_slice();
-        let bytes: [u8; 16] = data.try_into().map_err(|_| {
-            anyhow::anyhow!("Oracle nonce payload must be 16 bytes")
-        })?;
+        let bytes: [u8; 16] = data
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("Oracle nonce payload must be 16 bytes"))?;
 
         Ok(u128::from_be_bytes(bytes))
     }
