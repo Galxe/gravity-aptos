@@ -27,7 +27,7 @@ use aptos_types::{
     validator_verifier::{ValidatorConsensusInfo, ValidatorVerifier},
 };
 use aptos_validator_transaction_pool::{TransactionFilter, VTxnPoolState};
-use futures_util::future::AbortHandle;
+use futures_util::{future::AbortHandle, StreamExt};
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
@@ -448,6 +448,163 @@ async fn test_jwk_manager_state_transition() {
     // expected_states.remove(&issuer_bob);
     // expected_states.remove(&issuer_carl);
     assert_eq!(expected_states, jwk_manager.states_by_issuer);
+}
+
+#[tokio::test]
+async fn test_stale_oracle_certification_does_not_finish_replacement_proposal() {
+    use super::oracle_recovery::{publish_live_commit, PersistedOracleDelta};
+    let update_progress = |block, nonce| {
+        publish_live_commit(block, &[PersistedOracleDelta {
+            block,
+            source: (0, 1),
+            nonce,
+        }])
+        .unwrap();
+    };
+    update_progress(10, 3);
+
+    let epoch = 999;
+    let key = Arc::new(PrivateKey::generate_for_testing());
+    let address = AccountAddress::ZERO;
+    let verifier = ValidatorVerifier::new(vec![ValidatorConsensusInfo::new(
+        address,
+        PublicKey::from(key.as_ref()),
+        1,
+    )]);
+    let certifier = Arc::new(DummyUpdateCertifier::default());
+    let pool = VTxnPoolState::default();
+    let mut manager = JWKManager::new(
+        key.clone(),
+        address,
+        Arc::new(EpochState::new(epoch, verifier)),
+        certifier.clone(),
+        pool.clone(),
+    );
+
+    let issuer = issuer_from_str("gravity://0/1/events");
+    let observation =
+        |payload| vec![JWK::Unsupported(UnsupportedJWK::new_for_testing("event", payload)).into()];
+    let certify = |index: usize| {
+        let update = certifier.invocations.lock()[index].1.clone();
+        let signature = key.sign(&update).unwrap();
+        let multi_sig = AggregateSignature::new(BitVec::from(vec![true]), Some(signature));
+        QuorumCertifiedUpdate { update, multi_sig }
+    };
+    let pool_transactions = || {
+        pool.pull(
+            Instant::now() + Duration::from_secs(3600),
+            epoch,
+            2048,
+            TransactionFilter::empty(),
+        )
+    };
+    manager
+        .process_new_observation(issuer.clone(), observation("first"), Some(4))
+        .unwrap();
+
+    // The first replacement follows committed progress. The second changes
+    // the payload while keeping the same proposal version.
+    for (index, (previous_version, payload)) in [(4, "recovered"), (7, "replacement")]
+        .into_iter()
+        .enumerate()
+    {
+        let stale = certify(index);
+        assert_eq!(stale.update.version, previous_version);
+        manager
+            .qc_update_tx
+            .push(issuer.clone(), stale.clone())
+            .unwrap();
+
+        update_progress(11, 6);
+        manager
+            .process_new_observation(issuer.clone(), observation(payload), Some(7))
+            .unwrap();
+        let current = certifier.invocations.lock()[index + 1].1.clone();
+        assert_eq!(current.version, 7);
+        assert_ne!(current.jwks, stale.update.jwks);
+
+        let queued = manager.qc_update_rx.next().await.unwrap();
+        let rejected = manager.process_quorum_certified_update(queued);
+        assert!(
+            pool_transactions().is_empty(),
+            "stale certification populated the transaction pool (old version {previous_version})"
+        );
+        assert!(matches!(
+            &manager.states_by_issuer[&issuer].consensus_state,
+            ConsensusState::InProgress { my_proposal, .. } if my_proposal.observed == current
+        ));
+        assert!(rejected.is_err());
+    }
+
+    let matching = certify(2);
+    manager
+        .process_quorum_certified_update(matching.clone())
+        .unwrap();
+    assert!(matches!(
+        &manager.states_by_issuer[&issuer].consensus_state,
+        ConsensusState::Finished { quorum_certified, .. } if quorum_certified == &matching
+    ));
+    assert_eq!(pool_transactions(), vec![
+        ValidatorTransaction::ObservedJWKUpdate(matching)
+    ]);
+
+    use super::oracle_recovery as progress;
+    let mut rx = progress::subscribe();
+    let a = (0, 1);
+    let b = (0, 2);
+    let delta = PersistedOracleDelta {
+        block: 12,
+        source: a,
+        nonce: 7,
+    };
+    progress::mark_live_commit_pending(&[delta]);
+    assert!(manager
+        .process_new_observation(issuer.clone(), observation("next"), Some(8))
+        .is_err());
+    let other = issuer_from_str("gravity://0/2/events");
+    manager
+        .process_new_observation(other.clone(), observation("second"), Some(1))
+        .unwrap();
+    assert!(progress::publish_live_commit(11, &[delta]).is_err());
+    assert!(progress::current().signing_nonce(a, 0).is_err());
+    progress::publish_live_commit(12, &[delta]).unwrap();
+    // Notifications may coalesce. A later write to B must still retire A's
+    // transaction even if the relayer never observes another event for A.
+    progress::publish_live_commit(13, &[PersistedOracleDelta {
+        block: 13,
+        source: b,
+        nonce: 1,
+    }])
+    .unwrap();
+    rx.changed().await.unwrap();
+    manager
+        .apply_oracle_progress(&rx.borrow_and_update(), &[(issuer.clone(), a), (other, b)])
+        .unwrap();
+    assert!(pool_transactions().is_empty());
+    assert_eq!(
+        manager.states_by_issuer[&issuer]
+            .convert_oracle_nonce()
+            .unwrap(),
+        7
+    );
+    progress::enable();
+    let superseded = progress::begin(true).unwrap();
+    let current = progress::begin(false).unwrap();
+    progress::publish_snapshot(superseded, 13, [(a, 9)]).unwrap();
+    assert!(!progress::current().ready);
+    progress::publish_snapshot(current, 11, [(a, 6)]).unwrap();
+    assert!(progress::current().signing_nonce(a, 0).is_err());
+    manager
+        .apply_oracle_progress(&progress::current(), &[(issuer.clone(), a)])
+        .unwrap();
+    assert_eq!(
+        progress::current()
+            .signing_nonce(a, manager.applied_recovery_generation)
+            .unwrap(),
+        Some(7)
+    );
+    assert_eq!(progress::current().committed_nonce(b), Some(1));
+    assert!(progress::begin(false).is_none());
 }
 
 fn new_rpc_observation_request(
